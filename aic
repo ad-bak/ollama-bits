@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+MODEL="qwen2.5-coder:3b"
+
+# Colors
+bold=$(tput bold)
+reset=$(tput sgr0)
+green=$(tput setaf 2)
+red=$(tput setaf 1)
+yellow=$(tput setaf 3)
+cyan=$(tput setaf 6)
+magenta=$(tput setaf 5)
+
+# Git context
+BRANCH=$(git rev-parse --abbrev-ref HEAD)
+STAGED_FILES=$(git diff --name-only --cached)
+STAGED_DIFF=$(git diff --cached --unified=3 | head -n 200)
+
+if [ -z "$STAGED_FILES" ]; then
+  echo "${red}No staged files.${reset} Use: git add <files>"
+  exit 1
+fi
+
+# 🧠 Filter out snapshots
+NON_SNAPSHOT_FILES=$(echo "$STAGED_FILES" | grep -Ev '(__snapshots__|\.snap$)' || true)
+SNAPSHOT_FILES=$(echo "$STAGED_FILES" | grep -E '(__snapshots__|\.snap$)' || true)
+
+if [ -n "$SNAPSHOT_FILES" ]; then
+  echo "${yellow}⚡ Snapshot files detected — excluded from AI prompt.${reset}"
+fi
+
+if [ -z "$NON_SNAPSHOT_FILES" ]; then
+  SUBJECT="test: update snapshot files"
+  BODY=""
+else
+  STAGED_DIFF=$(git diff --cached --unified=3 $(echo "$NON_SNAPSHOT_FILES") | head -n 200)
+
+  PROMPT="Summarize the following staged git diff into a short Conventional Commit message.
+Format:
+SUBJECT: <message>
+BODY: <bullets>
+
+Branch: ${BRANCH}
+Files: ${NON_SNAPSHOT_FILES}
+
+Diff:
+${STAGED_DIFF}"
+
+  generate_commit() {
+    curl -s http://localhost:11434/api/chat \
+      -H "Content-Type: application/json" \
+      -d "{
+        \"model\": \"$MODEL\",
+        \"stream\": false,
+        \"messages\": [{\"role\": \"user\", \"content\": $(jq -Rs . <<<"$PROMPT")}],
+        \"options\": {\"temperature\": 0.1, \"num_predict\": 128}
+      }"
+  }
+
+  RESP=$(generate_commit)
+  TEXT=$(echo "$RESP" | jq -r '.message.content')
+
+  SUBJECT=$(echo "$TEXT" | grep "^SUBJECT:" | sed 's/^SUBJECT: *//')
+  BODY=$(echo "$TEXT" | sed -n '/^BODY:/,$ p' | tail -n +2 | sed '/^$/d')
+fi
+
+# 🧾 Display final proposal
+echo
+echo "${bold}${cyan}Proposed Commit Message${reset}"
+echo "${bold}───────────────────────────────${reset}"
+echo "${green}${bold}${SUBJECT}${reset}"
+echo
+[ -n "$BODY" ] && echo "${yellow}${BODY}${reset}" && echo
+echo "${bold}${magenta}Files:${reset} ${STAGED_FILES}"
+echo "${bold}${magenta}Branch:${reset} ${BRANCH}"
+echo "${bold}───────────────────────────────${reset}"
+echo
+echo -n "Use this message? ${green}[y]${reset} / ${red}[n]${reset} / ${yellow}[r]etry${reset}: "
+
+read -r -n1 ans
+echo
+
+case "$ans" in
+  y|Y|"")
+    echo "${green}✔ Committing...${reset}"
+    git commit -m "$SUBJECT" ${BODY:+-m "$BODY"}
+    ;;
+  r|R|c|C)
+    echo "${yellow}↻ Retrying...${reset}"
+    sleep 1
+    exec "$0"
+    ;;
+  *)
+    echo "${red}✗ Aborted.${reset}"
+    ;;
+esac
